@@ -337,16 +337,19 @@ class AsrEngine:
         return state.last_text
 
     def _advance_rebuild(self, state: LiveStreamState, is_final: bool) -> str:
-        """Fallback (stream_mode=rebuild): re-preprocess the whole utterance each
-        drain. Correct but O(n2); use only if incremental output looks wrong."""
+        """Default path: re-preprocess the whole utterance each drain (known-good
+        feature path), but fast-forward the buffer to the already-consumed position
+        so we don't re-slice/re-emit old chunks. O(n) mel per drain; bounded per
+        utterance (reset on finalize/commit)."""
         if state.raw.shape[0] == 0:
             return state.last_text
         with self.lock, self._torch.no_grad():
             buffer = self._new_buffer()
             buffer.append_audio(state.raw, stream_id=-1)
-            for step_num, (chunk_audio, chunk_lengths) in enumerate(buffer):
-                if step_num < state.consumed_chunks:
-                    continue
+            # Resume where we left off (buffer.__iter__ does not reset the pointer).
+            buffer.buffer_idx = state.buffer_idx
+            buffer.step = state.consumed_chunks
+            for chunk_audio, chunk_lengths in buffer:
                 if not is_final and buffer.is_buffer_empty():
                     break
                 (
@@ -365,12 +368,15 @@ class AsrEngine:
                     keep_all_outputs=buffer.is_buffer_empty(),
                     previous_hypotheses=state.previous_hypotheses,
                     previous_pred_out=state.pred_out_stream,
-                    drop_extra_pre_encoded=_calc_drop_extra_pre_encoded(self.model, step_num),
+                    drop_extra_pre_encoded=_calc_drop_extra_pre_encoded(
+                        self.model, state.consumed_chunks
+                    ),
                     return_transcription=True,
                 )
                 state.consumed_chunks += 1
                 if transcribed_texts:
                     state.last_text = _extract_text(transcribed_texts[0])
+            state.buffer_idx = buffer.buffer_idx
         return state.last_text
 
     def stream_file(self, samples: np.ndarray) -> Iterator[str]:

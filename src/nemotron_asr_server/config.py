@@ -49,10 +49,10 @@ class Settings(BaseSettings):
     # Decoding
     rnnt_max_symbols: int = 10  # greedy RNNT cap per frame; guards against runaway loops
 
-    # Streaming engine: "incremental" (O(new audio) per step, recommended) or
-    # "rebuild" (re-preprocess the whole utterance each step; correct but O(n^2),
-    # use only as a correctness fallback).
-    stream_mode: str = "incremental"
+    # Streaming engine: "rebuild" (default, known-good — uses NeMo's append_audio
+    # each step; now fast-forwarded to skip re-slicing consumed chunks) or
+    # "incremental" (experimental: persist features, O(new audio) per step).
+    stream_mode: str = "rebuild"
 
     # Streaming
     # Number of raw audio samples the simple WS accumulates before logging a warning
