@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nemotron ASR Tester</title>
+<style>
+  :root { --bg:#0f1419; --panel:#1a212b; --border:#2a3340; --fg:#e6edf3;
+          --muted:#8b98a8; --accent:#76b900; --accent2:#3b82f6; --warn:#e0a000; --err:#e5534b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--fg); padding:24px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:20px;
+         background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px 16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(330px,1fr)); gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:99px; background:var(--border); color:var(--muted); }
+  label { color:var(--muted); font-size:12px; }
+  input[type=text], select { background:#0d1117; color:var(--fg); border:1px solid var(--border);
+         border-radius:6px; padding:6px 8px; font:inherit; }
+  input[type=text] { min-width:230px; }
+  button { background:var(--accent); color:#06250a; border:0; border-radius:6px; padding:8px 14px;
+           font:inherit; font-weight:600; cursor:pointer; }
+  button.secondary { background:var(--accent2); color:#fff; }
+  button.ghost { background:var(--border); color:var(--fg); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .transcript { background:#0d1117; border:1px solid var(--border); border-radius:6px; padding:10px;
+                min-height:70px; white-space:pre-wrap; word-break:break-word; }
+  .transcript .partial { color:var(--muted); }
+  .metrics { display:grid; grid-template-columns:1fr 1fr; gap:6px 14px; margin-top:12px; font-size:13px; }
+  .metrics .k { color:var(--muted); }
+  .metrics .v { text-align:right; font-variant-numeric:tabular-nums; font-weight:600; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .dot.ok { background:var(--accent); } .dot.live { background:var(--accent2); animation:pulse 1s infinite; }
+  .dot.err { background:var(--err); } .dot.warn { background:var(--warn); }
+  @keyframes pulse { 50% { opacity:.3; } }
+  .log { font:11px ui-monospace,Menlo,monospace; color:var(--muted); background:#0d1117;
+         border:1px solid var(--border); border-radius:6px; padding:8px; max-height:120px;
+         overflow:auto; margin-top:10px; white-space:pre-wrap; }
+  .hint { color:var(--muted); font-size:12px; margin-top:6px; }
+  a { color:var(--accent2); }
+</style>
+</head>
+<body>
+  <h1>Nemotron ASR Tester</h1>
+  <p class="sub">Test all three transcription paths against your <code>nemotron-asr-server</code> and watch the latency.</p>
+
+  <div class="bar">
+    <label>Server</label>
+    <input id="baseUrl" type="text" placeholder="http://host:port" value="http://localhost:8080" />
+    <button class="ghost" id="pingBtn">Check /health</button>
+    <span id="healthDot" class="dot"></span>
+    <span id="healthText" style="color:var(--muted)">unknown</span>
+    <span class="hint">⚠ Include <code>http://</code> — a bare <code>host:port</code> won't work.</span>
+  </div>
+
+  <div class="grid">
+
+    <!-- 1. FILE / HTTP -->
+    <div class="panel">
+      <h2><span class="badge">HTTP</span> File transcription <span id="d1" class="dot"></span></h2>
+      <div class="row"><input id="file1" type="file" accept="audio/*" /></div>
+      <div class="row">
+        <label>format</label>
+        <select id="fmt1"><option>json</option><option>text</option><option>verbose_json</option></select>
+        <label><input id="stream1" type="checkbox" /> stream (SSE)</label>
+        <button id="run1">Transcribe</button>
+      </div>
+      <div class="transcript" id="out1"></div>
+      <div class="metrics">
+        <span class="k">Audio duration</span><span class="v" id="m1dur">–</span>
+        <span class="k">Time to first token</span><span class="v" id="m1ttf">–</span>
+        <span class="k">Total time</span><span class="v" id="m1tot">–</span>
+        <span class="k">Real-time factor</span><span class="v" id="m1rtf">–</span>
+      </div>
+      <div class="hint">POST <code>/v1/audio/transcriptions</code> — OpenAI-compatible. RTF &lt; 1 = faster than real time.</div>
+    </div>
+
+    <!-- 2. SIMPLE WS -->
+    <div class="panel">
+      <h2><span class="badge">WS</span> Raw-PCM stream <span id="d2" class="dot"></span></h2>
+      <div class="row">
+        <label>source</label>
+        <select id="src2"><option value="mic">Microphone</option><option value="file">File</option></select>
+        <input id="file2" type="file" accept="audio/*" style="display:none" />
+        <label><input id="pace2" type="checkbox" checked /> real-time pace (file)</label>
+      </div>
+      <div class="row">
+        <button id="start2" class="secondary">Start</button>
+        <button id="stop2" class="ghost" disabled>Stop / finalize</button>
+      </div>
+      <div class="transcript" id="out2"></div>
+      <div class="metrics">
+        <span class="k">Time to first partial</span><span class="v" id="m2ttf">–</span>
+        <span class="k">Updates</span><span class="v" id="m2upd">0</span>
+        <span class="k">Stream wall time</span><span class="v" id="m2tot">–</span>
+        <span class="k">Last partial @</span><span class="v" id="m2last">–</span>
+      </div>
+      <div class="log" id="log2"></div>
+      <div class="hint"><code>/ws</code> — binary int16 PCM, lowest overhead.</div>
+    </div>
+
+    <!-- 3. REALTIME WS -->
+    <div class="panel">
+      <h2><span class="badge">WS</span> OpenAI Realtime <span id="d3" class="dot"></span></h2>
+      <div class="row">
+        <label>source</label>
+        <select id="src3"><option value="mic">Microphone</option><option value="file">File</option></select>
+        <input id="file3" type="file" accept="audio/*" style="display:none" />
+        <label><input id="pace3" type="checkbox" checked /> real-time pace (file)</label>
+      </div>
+      <div class="row">
+        <button id="start3" class="secondary">Start</button>
+        <button id="stop3" class="ghost" disabled>Stop / commit</button>
+      </div>
+      <div class="transcript" id="out3"></div>
+      <div class="metrics">
+        <span class="k">Time to first delta</span><span class="v" id="m3ttf">–</span>
+        <span class="k">Deltas</span><span class="v" id="m3upd">0</span>
+        <span class="k">Stream wall time</span><span class="v" id="m3tot">–</span>
+        <span class="k">Last delta @</span><span class="v" id="m3last">–</span>
+      </div>
+      <div class="log" id="log3"></div>
+      <div class="hint"><code>/v1/realtime</code> — base64 PCM <code>input_audio_buffer.append</code>.</div>
+    </div>
+
+  </div>
+
+<script>
+const TARGET_SR = 16000, CHUNK_MS = 80;
+const $ = id => document.getElementById(id);
+const now = () => performance.now();
+const ms = v => v == null ? "–" : (v >= 1000 ? (v/1000).toFixed(2)+" s" : Math.round(v)+" ms");
+
+// Persist server URL.
+$("baseUrl").value = localStorage.getItem("asrBase") || $("baseUrl").value;
+$("baseUrl").addEventListener("change", () => localStorage.setItem("asrBase", base()));
+function base() { return $("baseUrl").value.trim().replace(/\/+$/, ""); }
+function wsBase() { return base().replace(/^http/, "ws"); }
+function dot(el, cls) { $(el).className = "dot " + (cls||""); }
+function logTo(id, msg) { const e = $(id); e.textContent += msg + "\n"; e.scrollTop = e.scrollHeight; }
+
+// ---- audio helpers ----------------------------------------------------------
+function resampleTo16k(float32, srcRate) {
+  if (srcRate === TARGET_SR) return float32;
+  const ratio = srcRate / TARGET_SR;
+  const outLen = Math.floor(float32.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio, idx = Math.floor(pos), frac = pos - idx;
+    const a = float32[idx] || 0, b = float32[idx + 1] || a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+function floatToPCM16(float32) {
+  const buf = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    let s = Math.max(-1, Math.min(1, float32[i]));
+    buf[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return buf;
+}
+function pcm16ToBase64(int16) {
+  const bytes = new Uint8Array(int16.buffer);
+  let bin = ""; const C = 0x8000;
+  for (let i = 0; i < bytes.length; i += C)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + C));
+  return btoa(bin);
+}
+async function decodeFileTo16k(file) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+  const ch0 = buf.getChannelData(0);
+  ctx.close();
+  return { pcm: resampleTo16k(ch0, buf.sampleRate), durationSec: buf.duration };
+}
+
+// ---- 1. FILE / HTTP ---------------------------------------------------------
+$("run1").addEventListener("click", async () => {
+  const f = $("file1").files[0];
+  if (!f) return alert("Pick an audio file first.");
+  dot("d1", "live"); $("out1").textContent = "";
+  ["m1ttf","m1tot","m1rtf","m1dur"].forEach(id => $(id).textContent = "–");
+  let durSec = null;
+  try { durSec = (await decodeFileTo16k(f)).durationSec; $("m1dur").textContent = durSec.toFixed(2)+" s"; } catch {}
+
+  const fd = new FormData();
+  fd.append("file", f);
+  fd.append("response_format", $("fmt1").value);
+  fd.append("stream", $("stream1").checked ? "true" : "false");
+  const t0 = now();
+  try {
+    const res = await fetch(base() + "/v1/audio/transcriptions", { method:"POST", body:fd });
+    if (!res.ok) throw new Error("HTTP " + res.status + " " + (await res.text()));
+    let ttf = null, total;
+    if ($("stream1").checked) {
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = "", full = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream:true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          const evt = JSON.parse(data);
+          if (evt.type === "transcript.text.delta") {
+            if (ttf == null) { ttf = now() - t0; $("m1ttf").textContent = ms(ttf); }
+            full += evt.delta; $("out1").textContent = full;
+          } else if (evt.type === "transcript.text.done") {
+            $("out1").textContent = evt.text;
+          }
+        }
+      }
+      total = now() - t0;
+    } else {
+      const ct = res.headers.get("content-type") || "";
+      const text = ct.includes("application/json") ? (await res.json()).text : await res.text();
+      total = now() - t0; ttf = total;
+      $("out1").textContent = text;
+      $("m1ttf").textContent = ms(ttf);
+    }
+    $("m1tot").textContent = ms(total);
+    if (durSec) $("m1rtf").textContent = (total/1000/durSec).toFixed(2) + "×";
+    dot("d1", "ok");
+  } catch (e) { $("out1").textContent = "Error: " + e.message; dot("d1", "err"); }
+});
+
+// ---- shared streaming engine for WS panels ----------------------------------
+function makeStreamer(cfg) {
+  // cfg: { idx, buildSocket, onAudioChunk(int16, ws), onFinalize(ws), handleMessage(data, st) }
+  let ws, audioCtx, mediaStream, processor, source, st;
+
+  function setMetrics() {
+    $("m"+cfg.idx+"upd").textContent = st.updates;
+    $("m"+cfg.idx+"tot").textContent = ms(now() - st.t0);
+  }
+  function reset() {
+    st = { t0: now(), tFirst: null, updates: 0, partial: "", finalText: "" };
+    $("out"+cfg.idx).innerHTML = "";
+    ["ttf","last"].forEach(k => $("m"+cfg.idx+k).textContent = "–");
+    $("m"+cfg.idx+"upd").textContent = "0";
+    $("m"+cfg.idx+"tot").textContent = "–";
+    $("log"+cfg.idx).textContent = "";
+  }
+  function render() {
+    const o = $("out"+cfg.idx);
+    o.innerHTML = "";
+    if (st.finalText) o.appendChild(document.createTextNode(st.finalText + " "));
+    if (st.partial) { const s = document.createElement("span"); s.className="partial"; s.textContent = st.partial; o.appendChild(s); }
+  }
+  function noteUpdate(isFirst) {
+    if (isFirst && st.tFirst == null) { st.tFirst = now() - st.t0; $("m"+cfg.idx+"ttf").textContent = ms(st.tFirst); }
+    st.updates++; $("m"+cfg.idx+"last").textContent = ms(now() - st.t0); setMetrics();
+  }
+
+  async function start() {
+    reset();
+    dot("d"+cfg.idx, "live");
+    ws = new WebSocket(cfg.wsUrl());
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = ev => cfg.handleMessage(JSON.parse(ev.data), st, { noteUpdate, render, log:m=>logTo("log"+cfg.idx,m) });
+    ws.onerror = () => { dot("d"+cfg.idx, "err"); logTo("log"+cfg.idx, "socket error"); };
+    ws.onclose = () => { dot("d"+cfg.idx, st.finalText ? "ok" : "warn"); };
+    await new Promise((res, rej) => { ws.onopen = res; setTimeout(() => rej(new Error("ws open timeout")), 8000); });
+    logTo("log"+cfg.idx, "connected " + cfg.wsUrl());
+
+    const src = $("src"+cfg.idx).value;
+    st.t0 = now();
+    if (src === "mic") await startMic();
+    else await startFile();
+  }
+
+  async function startMic() {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    source = audioCtx.createMediaStreamSource(mediaStream);
+    processor = audioCtx.createScriptProcessor(4096, 1, 0);
+    source.connect(processor); processor.connect(audioCtx.destination);
+    processor.onaudioprocess = e => {
+      if (!ws || ws.readyState !== 1) return;
+      const pcm = floatToPCM16(resampleTo16k(e.inputBuffer.getChannelData(0), audioCtx.sampleRate));
+      cfg.onAudioChunk(pcm, ws);
+    };
+    logTo("log"+cfg.idx, "mic @ "+audioCtx.sampleRate+"Hz → 16k, streaming…");
+  }
+
+  async function startFile() {
+    const f = $("file"+cfg.idx).files[0];
+    if (!f) { alert("Choose a file for this source."); stop(); return; }
+    const { pcm, durationSec } = await decodeFileTo16k(f);
+    logTo("log"+cfg.idx, "file "+durationSec.toFixed(2)+"s → streaming "+(pcm.length)+" samples");
+    const pace = $("pace"+cfg.idx).checked;
+    const chunk = Math.round(TARGET_SR * CHUNK_MS / 1000);
+    for (let i = 0; i < pcm.length; i += chunk) {
+      if (!ws || ws.readyState !== 1) return;
+      cfg.onAudioChunk(floatToPCM16(pcm.subarray(i, i + chunk)), ws);
+      if (pace) await new Promise(r => setTimeout(r, CHUNK_MS));
+    }
+    cfg.onFinalize(ws);
+    logTo("log"+cfg.idx, "file sent, finalize requested");
+  }
+
+  function stop() {
+    try { if (processor) { processor.disconnect(); source.disconnect(); } } catch {}
+    try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch {}
+    try { if (audioCtx) audioCtx.close(); } catch {}
+    processor = source = mediaStream = audioCtx = null;
+    if (ws && ws.readyState === 1) cfg.onFinalize(ws);
+  }
+
+  return { start, stop };
+}
+
+// ---- 2. SIMPLE WS -----------------------------------------------------------
+const s2 = makeStreamer({
+  idx: 2,
+  wsUrl: () => wsBase() + "/ws",
+  onAudioChunk: (pcm, ws) => ws.send(pcm.buffer),
+  onFinalize: ws => ws.send(JSON.stringify({ type:"end" })),
+  handleMessage: (d, st, h) => {
+    if (d.type === "ready") { h.log("server ready"); return; }
+    if (d.type === "transcript") {
+      const isFirst = st.updates === 0;
+      if (d.is_final) { st.finalText = d.text; st.partial = ""; }
+      else { st.partial = d.text; }
+      h.noteUpdate(isFirst); h.render();
+    } else if (d.type === "error") h.log("error: " + d.message);
+  },
+});
+// ---- 3. REALTIME WS ---------------------------------------------------------
+const s3 = makeStreamer({
+  idx: 3,
+  wsUrl: () => wsBase() + "/v1/realtime",
+  onAudioChunk: (pcm, ws) => ws.send(JSON.stringify({ type:"input_audio_buffer.append", audio: pcm16ToBase64(pcm) })),
+  onFinalize: ws => ws.send(JSON.stringify({ type:"input_audio_buffer.commit" })),
+  handleMessage: (d, st, h) => {
+    if (d.type && d.type.endsWith("transcription.delta")) {
+      st.finalText += d.delta; h.noteUpdate(st.updates === 0); h.render();
+    } else if (d.type && d.type.endsWith("transcription.completed")) {
+      st.finalText = d.transcript; st.partial = ""; h.noteUpdate(false); h.render();
+    } else if (d.type === "transcription_session.created") h.log("session created");
+    else if (d.type === "error") h.log("error: " + JSON.stringify(d.error || d));
+  },
+});
+
+function wire(streamer, idx) {
+  $("src"+idx).addEventListener("change", () => {
+    $("file"+idx).style.display = $("src"+idx).value === "file" ? "" : "none";
+  });
+  $("start"+idx).addEventListener("click", async () => {
+    $("start"+idx).disabled = true; $("stop"+idx).disabled = false;
+    try { await streamer.start(); } catch (e) { logTo("log"+idx, "start failed: "+e.message); dot("d"+idx,"err"); $("start"+idx).disabled=false; $("stop"+idx).disabled=true; }
+  });
+  $("stop"+idx).addEventListener("click", () => {
+    streamer.stop(); $("start"+idx).disabled = false; $("stop"+idx).disabled = true;
+  });
+}
+wire(s2, 2); wire(s3, 3);
+
+// ---- health -----------------------------------------------------------------
+async function ping() {
+  dot("healthDot", "warn"); $("healthText").textContent = "checking…";
+  try {
+    const r = await fetch(base() + "/health");
+    const j = await r.json();
+    dot("healthDot", j.status === "ok" ? "ok" : "warn");
+    $("healthText").textContent = j.status + " · " + (j.model||"") + " · " + (j.profile||"");
+  } catch (e) { dot("healthDot", "err"); $("healthText").textContent = "unreachable (" + e.message + ")"; }
+}
+$("pingBtn").addEventListener("click", ping);
+ping();
+</script>
+</body>
+</html>

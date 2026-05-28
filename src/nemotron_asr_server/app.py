@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from loguru import logger
 
@@ -48,6 +49,16 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
     app = FastAPI(title="nemotron-asr-server", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.engine = engine
+
+    # Permissive CORS so the bundled browser tester (tools/tester.html, opened via
+    # file://) and other web clients can read responses. Tighten allow_origins for
+    # a locked-down deployment.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     def _engine():
         eng = app.state.engine

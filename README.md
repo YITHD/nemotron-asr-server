@@ -30,6 +30,7 @@ It gives you:
   - [`WS /ws` (raw PCM, lowest latency)](#ws-ws--raw-pcm-lowest-latency)
   - [`WS /v1/realtime` (OpenAI Realtime subset)](#ws-v1realtime--openai-realtime-subset)
 - [Client examples](#client-examples)
+  - [Browser tester (no install)](#browser-tester-no-install)
 - [Run as a systemd service](#run-as-a-systemd-service)
 - [Docker (optional)](#docker-optional)
 - [Latency profiles](#latency-profiles)
@@ -107,10 +108,15 @@ python -m nemotron_asr_server --port 8080
 
 Smoke test:
 ```bash
-curl -s localhost:8080/health | python -m json.tool
-curl -s localhost:8080/v1/audio/transcriptions \
+curl -s http://localhost:8080/health | python -m json.tool
+curl -s http://localhost:8080/v1/audio/transcriptions \
   -F file=@sample.wav -F response_format=text
 ```
+
+> **Always include the `http://` scheme.** `curl host:port/v1/...` (no scheme) and an
+> accidental double slash like `host:port//v1/...` will not reach the right route — you'll get
+> `{"detail":"Not Found"}` even though the server is up. Use
+> `curl http://198.55.52.116:8777/v1/audio/transcriptions ...`.
 
 ---
 
@@ -187,6 +193,24 @@ Mirrors OpenAI's realtime **transcription** events for drop-in compatibility:
 ---
 
 ## Client examples
+
+### Browser tester (no install)
+
+[`tools/tester.html`](tools/tester.html) is a self-contained page — just **open it in your
+browser** (double-click, or `file://...`). It exercises all three transcription paths and shows
+latency:
+
+- **File transcription** (HTTP) — pick a file, optionally enable SSE streaming; reports time-to-first-token, total time, and real-time factor.
+- **Raw-PCM stream** (`/ws`) — microphone or file; live partials + finalize, time-to-first-partial.
+- **OpenAI Realtime** (`/v1/realtime`) — microphone or file; streaming deltas.
+
+Enter your server URL at the top (e.g. `http://198.55.52.116:8777` — **include `http://`**) and hit
+**Check /health**. Because the page is served from `file://`, the server enables permissive CORS so
+the browser can read responses (tighten `allow_origins` in `app.py` for locked-down deployments).
+Microphone capture requires a secure context — `localhost` is fine; for a remote IP either use the
+**File** source or front the server with HTTPS.
+
+### Command-line examples
 
 Runnable scripts live in [`examples/`](examples/) (install client extras with
 `uv pip install -e ".[examples]"`):
