@@ -229,7 +229,7 @@ class AsrEngine:
         if state.raw.shape[0] == 0:
             return state.last_text
 
-        with self.lock:
+        with self.lock, self._torch.no_grad():
             buffer = self._new_buffer()
             buffer.append_audio(state.raw, stream_id=-1)
             processed_this_call = 0
@@ -271,7 +271,7 @@ class AsrEngine:
         if self.model is None:
             raise RuntimeError("Model not loaded. Call load() first.")
 
-        with self.lock:
+        with self.lock, self._torch.no_grad():
             ch, tm, ch_len = self.model.encoder.get_initial_cache_state(batch_size=1)
             previous_hypotheses = pred_out_stream = None
             buffer = self._new_buffer()
