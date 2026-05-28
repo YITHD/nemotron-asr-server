@@ -1,0 +1,65 @@
+[project]
+name = "nemotron-asr-server"
+version = "0.1.0"
+description = "OpenAI-compatible streaming ASR server for nvidia/nemotron-speech-streaming-en-0.6b (Cache-Aware FastConformer + RNNT, NeMo, CUDA 13)."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = { text = "Apache-2.0" }
+authors = [{ name = "nemotron-asr-server contributors" }]
+keywords = ["asr", "speech-to-text", "streaming", "nemo", "nemotron", "openai", "cuda"]
+
+# Runtime dependencies for the *server itself*. The heavy ML stack (torch + NeMo)
+# is pulled in via the `gpu` optional group so that the lightweight test/lint
+# tooling can be installed without a CUDA toolchain. See README for CUDA 13 setup.
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "python-multipart>=0.0.9",
+    "soundfile>=0.12",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "loguru>=0.7",
+]
+
+[project.optional-dependencies]
+# Installed against the CUDA 13 PyTorch index — see README "Install (CUDA 13)".
+gpu = [
+    "torch>=2.6",
+    "torchaudio>=2.6",
+    "nemo-toolkit[asr]>=2.0",
+]
+# Client example for the OpenAI-compatible endpoint.
+examples = [
+    "openai>=1.30",
+    "websockets>=12.0",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+nemotron-asr-server = "nemotron_asr_server.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nemotron_asr_server"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]  # FastAPI uses function calls (File(), Form()) in defaults by design.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

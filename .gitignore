@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual envs / uv
+.venv/
+uv.lock
+
+# Model cache / weights
+*.nemo
+.cache/
+hf_cache/
+models/
+
+# Audio scratch
+*.wav.tmp
+scratch/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

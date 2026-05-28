@@ -1,0 +1,48 @@
+# Sample systemd unit for nemotron-asr-server.
+#
+# Install:
+#   sudo cp deploy/nemotron-asr.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now nemotron-asr
+#   journalctl -u nemotron-asr -f
+#
+# Edit User / WorkingDirectory / the absolute `uv` path in ExecStart / Environment
+# for your host before enabling. Find the uv path with `which uv`.
+
+[Unit]
+Description=Nemotron streaming ASR server (OpenAI-compatible)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nemotron
+Group=nemotron
+WorkingDirectory=/opt/nemotron-asr-server
+
+# Settings (override as needed). These map to NEMOTRON_ASR_* config.
+Environment=NEMOTRON_ASR_HOST=0.0.0.0
+Environment=NEMOTRON_ASR_PORT=8080
+Environment=NEMOTRON_ASR_PROFILE=ultra_low_80ms
+Environment=NEMOTRON_ASR_DEVICE=cuda
+# Pin the GPU and a writable HF cache so weights persist across restarts.
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=HF_HOME=/opt/nemotron-asr-server/hf_cache
+
+# Use the absolute path to uv (run `which uv`); falls back to the project venv.
+ExecStart=/usr/local/bin/uv run --project /opt/nemotron-asr-server nemotron-asr-server
+
+Restart=on-failure
+RestartSec=5
+# Model load + first-run download can be slow; give startup room.
+TimeoutStartSec=600
+KillSignal=SIGINT
+
+# Light hardening (relax if it interferes with your GPU/driver setup).
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/nemotron-asr-server
+
+[Install]
+WantedBy=multi-user.target
