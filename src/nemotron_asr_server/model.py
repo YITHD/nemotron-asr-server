@@ -43,6 +43,17 @@ def _regular(value: Any, default: int) -> int:
     return default
 
 
+def _calc_drop_extra_pre_encoded(model, step_num: int, pad_and_drop: bool = False) -> int:
+    """Frames to drop from the pre-encode cache for this streaming step.
+
+    Mirrors NeMo's example helper (which lives in the example script, not the
+    library): drop nothing on the first step, otherwise drop the configured count.
+    """
+    if step_num == 0 and not pad_and_drop:
+        return 0
+    return model.encoder.streaming_cfg.drop_extra_pre_encoded
+
+
 @dataclass
 class LiveStreamState:
     """Per-connection state for one live audio stream."""
@@ -218,8 +229,6 @@ class AsrEngine:
         if state.raw.shape[0] == 0:
             return state.last_text
 
-        from nemo.collections.asr.parts.utils.streaming_utils import calc_drop_extra_pre_encoded
-
         with self.lock:
             buffer = self._new_buffer()
             buffer.append_audio(state.raw, stream_id=-1)
@@ -247,7 +256,7 @@ class AsrEngine:
                     keep_all_outputs=buffer.is_buffer_empty(),
                     previous_hypotheses=state.previous_hypotheses,
                     previous_pred_out=state.pred_out_stream,
-                    drop_extra_pre_encoded=calc_drop_extra_pre_encoded(self.model, step_num, False),
+                    drop_extra_pre_encoded=_calc_drop_extra_pre_encoded(self.model, step_num),
                     return_transcription=True,
                 )
                 state.consumed_chunks += 1
@@ -261,7 +270,6 @@ class AsrEngine:
         """Yield the cumulative transcript after each streaming step over a full clip."""
         if self.model is None:
             raise RuntimeError("Model not loaded. Call load() first.")
-        from nemo.collections.asr.parts.utils.streaming_utils import calc_drop_extra_pre_encoded
 
         with self.lock:
             ch, tm, ch_len = self.model.encoder.get_initial_cache_state(batch_size=1)
@@ -285,7 +293,7 @@ class AsrEngine:
                     keep_all_outputs=buffer.is_buffer_empty(),
                     previous_hypotheses=previous_hypotheses,
                     previous_pred_out=pred_out_stream,
-                    drop_extra_pre_encoded=calc_drop_extra_pre_encoded(self.model, step_num, False),
+                    drop_extra_pre_encoded=_calc_drop_extra_pre_encoded(self.model, step_num),
                     return_transcription=True,
                 )
                 if transcribed_texts:
