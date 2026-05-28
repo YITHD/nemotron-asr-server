@@ -34,6 +34,8 @@ It gives you:
 - [Run as a systemd service](#run-as-a-systemd-service)
 - [Docker (optional)](#docker-optional)
 - [Latency profiles](#latency-profiles)
+- [8 kHz / phone audio](#8-khz--phone-audio)
+- [Concurrency & performance](#concurrency--performance)
 - [Development & tests](#development--tests)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
@@ -132,9 +134,14 @@ Every setting is a CLI flag **and** an env var (prefix `NEMOTRON_ASR_`). CLI fla
 | Host        | `--host`       | `NEMOTRON_ASR_HOST`           | `0.0.0.0`                                     |
 | Port        | `--port`       | `NEMOTRON_ASR_PORT`           | `8080`                                       |
 | Log level   | `--log-level`  | `NEMOTRON_ASR_LOG_LEVEL`      | `INFO`                                       |
+| Stream mode | —              | `NEMOTRON_ASR_STREAM_MODE`    | `incremental`                                |
 
 `--profile` ∈ `ultra_low_80ms`, `low_160ms`, `balanced_560ms`, `high_1120ms`
 (see [Latency profiles](#latency-profiles)).
+
+`NEMOTRON_ASR_STREAM_MODE` is `incremental` (default — O(new audio) per step, so latency stays flat
+over long utterances and across concurrent streams) or `rebuild` (re-preprocesses the whole
+utterance each step; correct but O(n²) — a fallback only if incremental output ever looks wrong).
 
 ---
 
@@ -164,10 +171,13 @@ data: [DONE]
 
 ### `WS /ws` — raw PCM, lowest latency
 
-The leanest path: send **little-endian `int16` mono PCM @ 16 kHz** as **binary** frames; there's no
+The leanest path: send **little-endian `int16` mono PCM** as **binary** frames; there's no
 base64/JSON envelope per chunk, so it's the lowest-overhead option.
 
-- On connect, server sends `{"type":"ready","sample_rate":16000,"format":"pcm_s16le"}`.
+- **Sample rate:** defaults to 16 kHz. For other rates (e.g. **8 kHz phone audio**) connect with
+  `?sample_rate=8000` and the server upsamples to 16 kHz for the model. See
+  [8 kHz / phone audio](#8-khz--phone-audio).
+- On connect, server sends `{"type":"ready","sample_rate":<in>,"model_sample_rate":16000,"format":"pcm_s16le"}`.
 - **Binary** message → audio chunk (any size; smaller = lower latency).
 - **Text** control messages:
   - `{"type":"finalize"}` → flush, emit a final transcript, keep the connection (new segment).
@@ -179,6 +189,8 @@ base64/JSON envelope per chunk, so it's the lowest-overhead option.
 ### `WS /v1/realtime` — OpenAI Realtime subset
 
 Mirrors OpenAI's realtime **transcription** events for drop-in compatibility:
+
+Also accepts `?sample_rate=8000` for phone audio (upsampled to 16 kHz server-side).
 
 - Client → server (JSON):
   - `{"type":"input_audio_buffer.append","audio":"<base64 pcm16>"}`
@@ -296,6 +308,33 @@ where each encoder frame is ~80 ms. Only the **right** (look-ahead) context chan
 
 ---
 
+## 8 kHz / phone audio
+
+The model runs at 16 kHz, but telephony is 8 kHz. Two ways to feed phone audio:
+
+- **HTTP upload** — just send the 8 kHz file; `/v1/audio/transcriptions` resamples any rate to
+  16 kHz automatically.
+- **WebSockets** — connect with `?sample_rate=8000` and send 8 kHz `int16` PCM; the server upsamples
+  to 16 kHz per stream:
+  ```
+  ws://host:8080/ws?sample_rate=8000
+  ws://host:8080/v1/realtime?sample_rate=8000
+  ```
+  CLI: `python examples/ws_simple_client.py call.wav --sample-rate 8000`.
+  In `tools/tester.html`, set the WS panel's **input rate** to **8 kHz (phone)** — it band-limits the
+  source to 8 kHz (real phone quality) and the server upsamples, exercising the full phone pipeline.
+
+## Concurrency & performance
+
+Live streaming is **O(new audio) per step** (incremental features + cache-aware decoding), so a
+single stream's latency stays flat for the whole utterance, and **several concurrent streams (≈2–8
+on one GPU)** interleave without slowing down. Inference is serialized by a lock (one GPU; NeMo isn't
+thread-safe), but each step is only a few milliseconds. For much higher concurrency, batching
+multiple streams into one forward pass would be the next step (not implemented). If you ever see
+latency grow with utterance length, confirm `NEMOTRON_ASR_STREAM_MODE=incremental` (the default).
+
+---
+
 ## Development & tests
 
 The server package is intentionally importable **without** torch/NeMo, so the unit tests run on a
@@ -324,14 +363,17 @@ against a fake engine, and HTTP/WebSocket route wiring via `TestClient`.
 - **Loading** — `nemo.collections.asr.models.ASRModel.from_pretrained(...)`, moved to the GPU,
   `eval()`, with `encoder.set_default_att_context_size(...)` set from the chosen profile and greedy
   RNNT decoding for low latency.
-- **Streaming** — chunking goes through NeMo's `CacheAwareStreamingAudioBuffer`, which prepares each
-  step's features (the `pre_encode_cache` + chunk window, per-chunk normalized) and is driven with
-  `conformer_stream_step(...)` + `calc_drop_extra_pre_encoded(...)` — the supported cache-aware path.
-  Each connection threads its own `cache_last_channel` / `cache_last_time` / `cache_last_channel_len`
-  tensors and `previous_hypotheses` between steps. The model returns a *cumulative* transcript; the
-  server emits only the new delta to avoid downstream duplication. The trailing (look-ahead) chunk is
-  deferred until more audio arrives or the stream is finalized, so trailing words land on finalize.
-  Long-running streams should send a periodic `finalize`/`commit` to bound per-utterance memory.
+- **Streaming** — chunking uses NeMo's `CacheAwareStreamingAudioBuffer` slicing +
+  `conformer_stream_step(...)` + `calc_drop_extra_pre_encoded(...)` (the supported cache-aware path).
+  In the default `incremental` mode, each step computes mel features only for the **newly-arrived**
+  audio (a seam-free sliding-window over the model preprocessor) and feeds them as pre-computed
+  features, resuming the buffer at the last position — so per-step work is O(new audio), not O(whole
+  utterance). Each connection threads its own `cache_last_channel` / `cache_last_time` /
+  `cache_last_channel_len` and `previous_hypotheses`; inference runs under `torch.no_grad()` so the
+  graph isn't retained. The model returns a *cumulative* transcript; the server emits only the new
+  delta. The trailing (look-ahead) chunk is deferred until more audio arrives or the stream is
+  finalized, so trailing words land on finalize. Long-running streams should send a periodic
+  `finalize`/`commit` to bound per-utterance memory.
 - **Audio** — uploads are decoded to 16 kHz mono float32 via libsndfile, falling back to ffmpeg for
   compressed formats; the WebSockets accept 16 kHz `int16` PCM directly.
 - **Concurrency** — one shared model on the GPU with inference serialized by a lock; each stream owns

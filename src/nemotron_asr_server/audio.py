@@ -48,6 +48,38 @@ def resample(samples: np.ndarray, orig_sr: int, target_sr: int = TARGET_SAMPLE_R
     return np.ascontiguousarray(out)
 
 
+class InputResampler:
+    """Stateful upsampler for a live PCM stream (e.g. 8 kHz phone -> 16 kHz model).
+
+    Carries a small tail of input samples between calls so the polyphase filter
+    has context across chunk boundaries, avoiding clicks. A no-op when the input
+    is already at the target rate.
+    """
+
+    _CARRY = 64  # input samples of context to retain between calls
+
+    def __init__(self, orig_sr: int, target_sr: int = TARGET_SAMPLE_RATE):
+        self.orig_sr = int(orig_sr)
+        self.target_sr = int(target_sr)
+        self._tail = np.zeros(0, dtype=np.float32)
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        samples = np.asarray(samples, dtype=np.float32)
+        if self.orig_sr == self.target_sr or samples.size == 0:
+            return samples
+        from math import gcd
+
+        from scipy.signal import resample_poly
+
+        g = gcd(self.orig_sr, self.target_sr)
+        up, down = self.target_sr // g, self.orig_sr // g
+        x = np.concatenate([self._tail, samples])
+        y = resample_poly(x, up, down).astype(np.float32)
+        drop = int(round(self._tail.shape[0] * up / down))
+        self._tail = x[-self._CARRY:].copy()
+        return np.ascontiguousarray(y[drop:])
+
+
 def pcm16_to_float32(data: bytes) -> np.ndarray:
     """Interpret a little-endian int16 PCM byte string as float32 in [-1, 1)."""
     if len(data) % 2:  # drop a trailing odd byte rather than misalign samples

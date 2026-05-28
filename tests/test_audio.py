@@ -8,6 +8,7 @@ import pytest
 from nemotron_asr_server import TARGET_SAMPLE_RATE
 from nemotron_asr_server.audio import (
     AudioDecodeError,
+    InputResampler,
     decode_audio,
     pcm16_to_float32,
     resample,
@@ -50,6 +51,37 @@ def test_resample_noop_when_rates_match():
     x = np.arange(10, dtype=np.float32)
     out = resample(x, TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE)
     assert np.array_equal(out, x)
+
+
+def test_input_resampler_noop_when_rates_match():
+    r = InputResampler(16000, 16000)
+    x = np.arange(100, dtype=np.float32)
+    assert np.array_equal(r.process(x), x)
+
+
+def test_input_resampler_8k_to_16k_doubles_length():
+    r = InputResampler(8000, 16000)
+    # Feed in chunks; total output ~= 2x total input, with stable continuity.
+    total_in = 0
+    total_out = 0
+    for _ in range(5):
+        chunk = np.zeros(160, dtype=np.float32)  # 20 ms @ 8 kHz
+        out = r.process(chunk)
+        total_in += chunk.shape[0]
+        total_out += out.shape[0]
+        assert out.dtype == np.float32
+    assert abs(total_out - total_in * 2) <= 4  # ~2x within filter slack
+
+
+def test_input_resampler_preserves_a_tone_band():
+    # A 1 kHz tone at 8 kHz should survive upsampling to 16 kHz (well under Nyquist).
+    sr = 8000
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    r = InputResampler(sr, 16000)
+    out = np.concatenate([r.process(tone[i:i + 400]) for i in range(0, len(tone), 400)])
+    assert abs(out.shape[0] - 2 * len(tone)) <= 8
+    assert np.max(np.abs(out)) > 0.5  # energy preserved
 
 
 def test_decode_empty_raises():

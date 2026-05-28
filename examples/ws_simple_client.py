@@ -21,17 +21,22 @@ import websockets
 TARGET_SR = 16000
 
 
-def load_pcm16(path: str) -> bytes:
+def load_pcm16(path: str, out_sr: int) -> bytes:
+    """Load audio and return little-endian int16 PCM at ``out_sr``.
+
+    Use ``--sample-rate 8000`` to simulate phone-band audio (the server upsamples
+    8 kHz back to 16 kHz for the model).
+    """
     audio, sr = sf.read(path, dtype="float32", always_2d=False)
     if audio.ndim == 2:
         audio = audio.mean(axis=1)
-    if sr != TARGET_SR:
+    if sr != out_sr:
         from math import gcd
 
         from scipy.signal import resample_poly
 
-        g = gcd(sr, TARGET_SR)
-        audio = resample_poly(audio, TARGET_SR // g, sr // g).astype(np.float32)
+        g = gcd(sr, out_sr)
+        audio = resample_poly(audio, out_sr // g, sr // g).astype(np.float32)
     return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
 
 
@@ -40,12 +45,15 @@ async def main() -> None:
     ap.add_argument("audio")
     ap.add_argument("--url", default="ws://localhost:8080/ws")
     ap.add_argument("--chunk-ms", type=int, default=80)
+    ap.add_argument("--sample-rate", type=int, default=16000,
+                    help="PCM rate to send (e.g. 8000 to simulate phone audio).")
     args = ap.parse_args()
 
-    pcm = load_pcm16(args.audio)
-    bytes_per_chunk = int(TARGET_SR * args.chunk_ms / 1000) * 2
+    pcm = load_pcm16(args.audio, args.sample_rate)
+    bytes_per_chunk = int(args.sample_rate * args.chunk_ms / 1000) * 2
+    url = args.url + ("&" if "?" in args.url else "?") + f"sample_rate={args.sample_rate}"
 
-    async with websockets.connect(args.url, max_size=None) as ws:
+    async with websockets.connect(url, max_size=None) as ws:
         print(json.loads(await ws.recv()))  # {"type":"ready",...}
 
         async def sender():

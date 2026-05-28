@@ -56,12 +56,21 @@ def _calc_drop_extra_pre_encoded(model, step_num: int, pad_and_drop: bool = Fals
 
 @dataclass
 class LiveStreamState:
-    """Per-connection state for one live audio stream."""
+    """Per-connection state for one live audio stream.
+
+    Holds the rolling raw audio, the persistent mel features computed from it so
+    far (so we never re-preprocess old audio), the streaming buffer position to
+    resume from, and the cache-aware decoder state.
+    """
 
     cache_last_channel: Any
     cache_last_time: Any
     cache_last_channel_len: Any
     raw: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    feats: Any = None        # persistent mel features tensor [1, F, T_done]
+    feat_done: int = 0       # number of feature frames already extracted
+    buffer_idx: int = 0      # CacheAwareStreamingAudioBuffer position to resume at
+    step: int = 0            # global streaming step (chunk index)
     consumed_chunks: int = 0
     previous_hypotheses: Any = None
     pred_out_stream: Any = None
@@ -80,8 +89,9 @@ class AsrEngine:
 
         # Filled in after load():
         self.subsampling_factor: int = 8
-        self.feature_hop_samples: int = 160  # 10 ms @ 16 kHz
-        self.chunk_size_frames: int = 0      # encoder-feature frames per streaming step
+        self.feature_hop_samples: int = 160      # 10 ms @ 16 kHz
+        self.feature_window_samples: int = 400   # 25 ms @ 16 kHz
+        self.chunk_size_frames: int = 0          # encoder-feature frames per streaming step
         self.online_normalization: bool = True
         # Drain trigger: how many new raw samples warrant running a streaming step.
         self.samples_per_chunk: int = TARGET_SAMPLE_RATE
@@ -145,12 +155,17 @@ class AsrEngine:
 
     def _derive_streaming_params(self) -> None:
         model = self.model
-        # Feature hop (window stride) in samples.
+        # Feature hop (window stride) and window length in samples.
         try:
             stride_s = float(model.cfg.preprocessor.window_stride)
             self.feature_hop_samples = int(round(stride_s * TARGET_SAMPLE_RATE))
         except Exception:
             self.feature_hop_samples = 160
+        try:
+            win_s = float(model.cfg.preprocessor.window_size)
+            self.feature_window_samples = int(round(win_s * TARGET_SAMPLE_RATE))
+        except Exception:
+            self.feature_window_samples = 400
 
         # Encoder subsampling factor (FastConformer = 8).
         for attr in ("subsampling_factor", "_subsampling_factor"):
@@ -205,19 +220,60 @@ class AsrEngine:
             cache_last_channel=ch, cache_last_time=tm, cache_last_channel_len=ch_len
         )
 
+    def _safe_frames(self, n_samples: int) -> int:
+        """Feature frames whose centered window lies fully within real audio."""
+        win, hop = self.feature_window_samples, self.feature_hop_samples
+        return max(0, (n_samples - win) // hop + 1)
+
+    def _extract_new_features(self, state: LiveStreamState) -> int:
+        """Incrementally compute seam-free mel features for newly-arrived audio.
+
+        Runs the model preprocessor on a small sliding window of the most recent
+        raw audio (not the whole utterance), discarding the leading ``guard``
+        frames that are contaminated by the window's own zero-padding so the kept
+        frames match a full-clip preprocessing. O(new audio) per call.
+        """
+        torch = self._torch
+        hop, win = self.feature_hop_samples, self.feature_window_samples
+        n = state.raw.shape[0]
+        safe = self._safe_frames(n)
+        if safe <= state.feat_done:
+            return 0
+
+        guard = win // hop + 3  # frames contaminated by the sub-window's left pad
+        start_frame = max(0, state.feat_done - guard)
+        seg = state.raw[start_frame * hop:]
+
+        device = next(self.model.parameters()).device
+        sig = torch.tensor(seg, dtype=torch.float32, device=device).unsqueeze(0)
+        length = torch.tensor([sig.shape[1]], dtype=torch.int64, device=device)
+        processed, _ = self.model.preprocessor(input_signal=sig, length=length)
+
+        local_start = state.feat_done - start_frame
+        want = safe - state.feat_done
+        new = processed[:, :, local_start : local_start + want]
+        if new.shape[-1] <= 0:
+            return 0
+        new = new.contiguous()
+        state.feats = new if state.feats is None else torch.cat([state.feats, new], dim=-1)
+        state.feat_done += new.shape[-1]
+        return new.shape[-1]
+
     def advance(self, state: LiveStreamState, raw_audio: np.ndarray, is_final: bool) -> str:
         """Append audio and run streaming steps for any newly-complete chunks.
 
         Returns the cumulative transcript so far. Cheap no-op (returns the last
         text) until at least one new full chunk of audio is available, unless
-        ``is_final`` forces a flush.
+        ``is_final`` forces a flush. Work per call is O(new audio), so it stays
+        fast for long utterances and many concurrent streams.
         """
         if raw_audio is not None and raw_audio.size:
             state.raw = np.concatenate([state.raw, np.asarray(raw_audio, dtype=np.float32)])
 
+        # Cheap pre-check (no lock) — skip until ~a full new chunk is available.
         if not is_final:
-            new_samples = state.raw.shape[0] - state.consumed_chunks * self.samples_per_chunk
-            if new_samples < self.samples_per_chunk:
+            avail_frames = self._safe_frames(state.raw.shape[0]) - state.buffer_idx
+            if avail_frames < self.chunk_size_frames:
                 return state.last_text
             if state.raw.shape[0] > self.max_buffered_seconds * TARGET_SAMPLE_RATE:
                 logger.warning(
@@ -226,18 +282,71 @@ class AsrEngine:
                     self.max_buffered_seconds,
                 )
 
+        if self.settings.stream_mode == "rebuild":
+            return self._advance_rebuild(state, is_final)
+
+        with self.lock, self._torch.no_grad():
+            self._extract_new_features(state)
+            if state.feats is None:
+                return state.last_text
+            t_done = state.feats.shape[-1]
+            if not is_final and (t_done - state.buffer_idx) < self.chunk_size_frames:
+                return state.last_text
+
+            buffer = self._new_buffer()
+            buffer.append_processed_signal(state.feats, stream_id=-1)
+            # Resume where we left off — no re-slicing of already-processed chunks.
+            buffer.buffer_idx = state.buffer_idx
+            buffer.step = state.step
+
+            for chunk_audio, chunk_lengths in buffer:
+                idx = buffer.buffer_idx  # start frame of the chunk just yielded
+                available = t_done - idx
+                if available <= 0:
+                    break
+                is_last = available <= self.chunk_size_frames
+                if not is_final and is_last:
+                    break  # defer the trailing partial chunk until more audio
+                keep = is_final and is_last
+                (
+                    state.pred_out_stream,
+                    transcribed_texts,
+                    state.cache_last_channel,
+                    state.cache_last_time,
+                    state.cache_last_channel_len,
+                    state.previous_hypotheses,
+                ) = self.model.conformer_stream_step(
+                    processed_signal=chunk_audio,
+                    processed_signal_length=chunk_lengths,
+                    cache_last_channel=state.cache_last_channel,
+                    cache_last_time=state.cache_last_time,
+                    cache_last_channel_len=state.cache_last_channel_len,
+                    keep_all_outputs=keep,
+                    previous_hypotheses=state.previous_hypotheses,
+                    previous_pred_out=state.pred_out_stream,
+                    drop_extra_pre_encoded=_calc_drop_extra_pre_encoded(self.model, state.step),
+                    return_transcription=True,
+                )
+                state.step += 1
+                if transcribed_texts:
+                    state.last_text = _extract_text(transcribed_texts[0])
+                if keep:
+                    break
+            state.buffer_idx = buffer.buffer_idx
+
+        return state.last_text
+
+    def _advance_rebuild(self, state: LiveStreamState, is_final: bool) -> str:
+        """Fallback (stream_mode=rebuild): re-preprocess the whole utterance each
+        drain. Correct but O(n2); use only if incremental output looks wrong."""
         if state.raw.shape[0] == 0:
             return state.last_text
-
         with self.lock, self._torch.no_grad():
             buffer = self._new_buffer()
             buffer.append_audio(state.raw, stream_id=-1)
-            processed_this_call = 0
             for step_num, (chunk_audio, chunk_lengths) in enumerate(buffer):
-                # Already handled in a previous drain (re-slicing is deterministic).
                 if step_num < state.consumed_chunks:
                     continue
-                # Mid-stream, leave the trailing padded chunk for later / finalize.
                 if not is_final and buffer.is_buffer_empty():
                     break
                 (
@@ -260,10 +369,8 @@ class AsrEngine:
                     return_transcription=True,
                 )
                 state.consumed_chunks += 1
-                processed_this_call += 1
                 if transcribed_texts:
                     state.last_text = _extract_text(transcribed_texts[0])
-
         return state.last_text
 
     def stream_file(self, samples: np.ndarray) -> Iterator[str]:

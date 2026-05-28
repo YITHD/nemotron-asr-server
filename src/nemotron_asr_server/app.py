@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from loguru import logger
 
 from . import TARGET_SAMPLE_RATE, __version__
-from .audio import AudioDecodeError, decode_audio, pcm16_to_float32
+from .audio import AudioDecodeError, InputResampler, decode_audio, pcm16_to_float32
 from .config import Settings, get_settings
 from .streaming import StreamingSession, text_delta
 
@@ -136,8 +136,11 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
         await ws.accept()
         eng = _engine()
         session = StreamingSession(eng)
+        in_sr = _input_sample_rate(ws)
+        resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
         await ws.send_json(
-            {"type": "ready", "sample_rate": TARGET_SAMPLE_RATE, "format": "pcm_s16le"}
+            {"type": "ready", "sample_rate": in_sr, "model_sample_rate": TARGET_SAMPLE_RATE,
+             "format": "pcm_s16le"}
         )
         try:
             while True:
@@ -145,7 +148,7 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if (data := msg.get("bytes")) is not None:
-                    pcm = pcm16_to_float32(data)
+                    pcm = resampler.process(pcm16_to_float32(data))
                     for upd in await asyncio.to_thread(session.feed, pcm):
                         await ws.send_json(
                             {"type": "transcript", "text": upd.text, "delta": upd.delta,
@@ -163,8 +166,10 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
                         if action == "end":
                             break
                         session = StreamingSession(eng)  # ready for the next segment
+                        resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
                     elif action == "reset":
                         session = StreamingSession(eng)
+                        resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
                         await ws.send_json({"type": "reset_ack"})
         except WebSocketDisconnect:
             pass
@@ -178,9 +183,11 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
         await ws.accept()
         eng = _engine()
         session = StreamingSession(eng)
+        in_sr = _input_sample_rate(ws)
+        resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
         item_id = f"item_{int(time.time()*1000)}"
         await ws.send_json({"type": "transcription_session.created",
-                            "session": {"model": settings.model_name}})
+                            "session": {"model": settings.model_name, "sample_rate": in_sr}})
         try:
             while True:
                 msg = await ws.receive()
@@ -190,14 +197,15 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
                 if text is None:
                     # Some clients send raw audio frames; accept them too.
                     if (data := msg.get("bytes")) is not None:
-                        await _realtime_feed(ws, session, pcm16_to_float32(data), item_id)
+                        pcm = resampler.process(pcm16_to_float32(data))
+                        await _realtime_feed(ws, session, pcm, item_id)
                     continue
                 evt = _parse_json(text)
                 etype = evt.get("type")
                 if etype == "input_audio_buffer.append":
                     audio_b64 = evt.get("audio", "")
                     pcm = (
-                        pcm16_to_float32(base64.b64decode(audio_b64))
+                        resampler.process(pcm16_to_float32(base64.b64decode(audio_b64)))
                         if audio_b64
                         else np.zeros(0, np.float32)
                     )
@@ -209,9 +217,11 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
                         "item_id": item_id, "transcript": final.text,
                     })
                     session = StreamingSession(eng)
+                    resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
                     item_id = f"item_{int(time.time()*1000)}"
                 elif etype == "input_audio_buffer.clear":
                     session = StreamingSession(eng)
+                    resampler = InputResampler(in_sr, TARGET_SAMPLE_RATE)
                 elif etype in ("session.update", "transcription_session.update"):
                     await ws.send_json({"type": "transcription_session.updated",
                                         "session": {"model": settings.model_name}})
@@ -281,6 +291,16 @@ def _sse(payload: dict) -> str:
 def _error(message: str, status: int = 400) -> JSONResponse:
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error"}},
                         status_code=status)
+
+
+def _input_sample_rate(ws: WebSocket) -> int:
+    """Read the client's PCM sample rate from ?sample_rate= (default 16 kHz)."""
+    raw = ws.query_params.get("sample_rate")
+    try:
+        sr = int(raw) if raw else TARGET_SAMPLE_RATE
+    except (TypeError, ValueError):
+        sr = TARGET_SAMPLE_RATE
+    return sr if 4000 <= sr <= 192000 else TARGET_SAMPLE_RATE
 
 
 def _parse_json(text: str) -> dict:

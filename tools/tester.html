@@ -87,6 +87,8 @@
         <label>source</label>
         <select id="src2"><option value="mic">Microphone</option><option value="file">File</option></select>
         <input id="file2" type="file" accept="audio/*" style="display:none" />
+        <label>input rate</label>
+        <select id="rate2"><option value="16000">16 kHz</option><option value="8000">8 kHz (phone)</option></select>
         <label><input id="pace2" type="checkbox" checked /> real-time pace (file)</label>
       </div>
       <div class="row">
@@ -111,6 +113,8 @@
         <label>source</label>
         <select id="src3"><option value="mic">Microphone</option><option value="file">File</option></select>
         <input id="file3" type="file" accept="audio/*" style="display:none" />
+        <label>input rate</label>
+        <select id="rate3"><option value="16000">16 kHz</option><option value="8000">8 kHz (phone)</option></select>
         <label><input id="pace3" type="checkbox" checked /> real-time pace (file)</label>
       </div>
       <div class="row">
@@ -145,9 +149,9 @@ function dot(el, cls) { $(el).className = "dot " + (cls||""); }
 function logTo(id, msg) { const e = $(id); e.textContent += msg + "\n"; e.scrollTop = e.scrollHeight; }
 
 // ---- audio helpers ----------------------------------------------------------
-function resampleTo16k(float32, srcRate) {
-  if (srcRate === TARGET_SR) return float32;
-  const ratio = srcRate / TARGET_SR;
+function resampleTo(float32, srcRate, dstRate) {
+  if (srcRate === dstRate) return float32;
+  const ratio = srcRate / dstRate;
   const outLen = Math.floor(float32.length / ratio);
   const out = new Float32Array(outLen);
   for (let i = 0; i < outLen; i++) {
@@ -157,6 +161,7 @@ function resampleTo16k(float32, srcRate) {
   }
   return out;
 }
+const resampleTo16k = (f, sr) => resampleTo(f, sr, TARGET_SR);
 function floatToPCM16(float32) {
   const buf = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
@@ -172,13 +177,14 @@ function pcm16ToBase64(int16) {
     bin += String.fromCharCode.apply(null, bytes.subarray(i, i + C));
   return btoa(bin);
 }
-async function decodeFileTo16k(file) {
+async function decodeFileTo(file, dstRate) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const buf = await ctx.decodeAudioData(await file.arrayBuffer());
   const ch0 = buf.getChannelData(0);
   ctx.close();
-  return { pcm: resampleTo16k(ch0, buf.sampleRate), durationSec: buf.duration };
+  return { pcm: resampleTo(ch0, buf.sampleRate, dstRate), durationSec: buf.duration };
 }
+const decodeFileTo16k = (file) => decodeFileTo(file, TARGET_SR);
 
 // ---- 1. FILE / HTTP ---------------------------------------------------------
 $("run1").addEventListener("click", async () => {
@@ -262,16 +268,20 @@ function makeStreamer(cfg) {
     st.updates++; $("m"+cfg.idx+"last").textContent = ms(now() - st.t0); setMetrics();
   }
 
+  function inputRate() { return parseInt($("rate"+cfg.idx).value, 10) || TARGET_SR; }
+
   async function start() {
     reset();
     dot("d"+cfg.idx, "live");
-    ws = new WebSocket(cfg.wsUrl());
+    st.rate = inputRate();
+    const url = wsBase() + cfg.path + "?sample_rate=" + st.rate;
+    ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     ws.onmessage = ev => cfg.handleMessage(JSON.parse(ev.data), st, { noteUpdate, render, log:m=>logTo("log"+cfg.idx,m) });
     ws.onerror = () => { dot("d"+cfg.idx, "err"); logTo("log"+cfg.idx, "socket error"); };
     ws.onclose = () => { dot("d"+cfg.idx, st.finalText ? "ok" : "warn"); };
     await new Promise((res, rej) => { ws.onopen = res; setTimeout(() => rej(new Error("ws open timeout")), 8000); });
-    logTo("log"+cfg.idx, "connected " + cfg.wsUrl());
+    logTo("log"+cfg.idx, "connected " + url);
 
     const src = $("src"+cfg.idx).value;
     st.t0 = now();
@@ -287,19 +297,19 @@ function makeStreamer(cfg) {
     source.connect(processor); processor.connect(audioCtx.destination);
     processor.onaudioprocess = e => {
       if (!ws || ws.readyState !== 1) return;
-      const pcm = floatToPCM16(resampleTo16k(e.inputBuffer.getChannelData(0), audioCtx.sampleRate));
+      const pcm = floatToPCM16(resampleTo(e.inputBuffer.getChannelData(0), audioCtx.sampleRate, st.rate));
       cfg.onAudioChunk(pcm, ws);
     };
-    logTo("log"+cfg.idx, "mic @ "+audioCtx.sampleRate+"Hz → 16k, streaming…");
+    logTo("log"+cfg.idx, "mic @ "+audioCtx.sampleRate+"Hz → "+st.rate+"Hz, streaming…");
   }
 
   async function startFile() {
     const f = $("file"+cfg.idx).files[0];
     if (!f) { alert("Choose a file for this source."); stop(); return; }
-    const { pcm, durationSec } = await decodeFileTo16k(f);
-    logTo("log"+cfg.idx, "file "+durationSec.toFixed(2)+"s → streaming "+(pcm.length)+" samples");
+    const { pcm, durationSec } = await decodeFileTo(f, st.rate);
+    logTo("log"+cfg.idx, "file "+durationSec.toFixed(2)+"s @ "+st.rate+"Hz → streaming "+(pcm.length)+" samples");
     const pace = $("pace"+cfg.idx).checked;
-    const chunk = Math.round(TARGET_SR * CHUNK_MS / 1000);
+    const chunk = Math.round(st.rate * CHUNK_MS / 1000);
     for (let i = 0; i < pcm.length; i += chunk) {
       if (!ws || ws.readyState !== 1) return;
       cfg.onAudioChunk(floatToPCM16(pcm.subarray(i, i + chunk)), ws);
@@ -323,7 +333,7 @@ function makeStreamer(cfg) {
 // ---- 2. SIMPLE WS -----------------------------------------------------------
 const s2 = makeStreamer({
   idx: 2,
-  wsUrl: () => wsBase() + "/ws",
+  path: "/ws",
   onAudioChunk: (pcm, ws) => ws.send(pcm.buffer),
   onFinalize: ws => ws.send(JSON.stringify({ type:"end" })),
   handleMessage: (d, st, h) => {
@@ -339,7 +349,7 @@ const s2 = makeStreamer({
 // ---- 3. REALTIME WS ---------------------------------------------------------
 const s3 = makeStreamer({
   idx: 3,
-  wsUrl: () => wsBase() + "/v1/realtime",
+  path: "/v1/realtime",
   onAudioChunk: (pcm, ws) => ws.send(JSON.stringify({ type:"input_audio_buffer.append", audio: pcm16ToBase64(pcm) })),
   onFinalize: ws => ws.send(JSON.stringify({ type:"input_audio_buffer.commit" })),
   handleMessage: (d, st, h) => {

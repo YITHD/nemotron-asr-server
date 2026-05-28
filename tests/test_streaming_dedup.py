@@ -55,6 +55,23 @@ def test_finalize_marks_final_and_flushes_remaining():
     assert final.text == "alpha beta gamma"
 
 
+def test_two_sessions_interleave_without_crosstalk():
+    # Distinct scripts; feed both sessions in an interleaved order and confirm each
+    # produces only its own transcript (independent per-stream state).
+    eng_a = FakeEngine(script=["alpha", "alpha2", "alpha3"], samples_per_chunk=100)
+    eng_b = FakeEngine(script=["beta", "beta2", "beta3"], samples_per_chunk=100)
+    a = StreamingSession(eng_a)
+    b = StreamingSession(eng_b)
+    block = np.ones(100, dtype=np.float32)
+    for _ in range(3):
+        a.feed(block)
+        b.feed(block)
+    fa = a.finalize()
+    fb = b.finalize()
+    assert fa.text == "alpha alpha2 alpha3"
+    assert fb.text == "beta beta2 beta3"
+
+
 def test_feed_after_finalize_raises():
     import pytest
 
