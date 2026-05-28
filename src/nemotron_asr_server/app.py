@@ -27,7 +27,7 @@ from loguru import logger
 from . import TARGET_SAMPLE_RATE, __version__
 from .audio import AudioDecodeError, decode_audio, pcm16_to_float32
 from .config import Settings, get_settings
-from .streaming import StreamingSession
+from .streaming import StreamingSession, text_delta
 
 
 def create_app(settings: Settings | None = None, engine: Any | None = None) -> FastAPI:
@@ -236,18 +236,41 @@ def create_app(settings: Settings | None = None, engine: Any | None = None) -> F
 
 # --------------------------------------------------------------------- helpers
 async def _sse_transcribe(engine, samples: np.ndarray):
-    """Server-Sent Events stream of OpenAI transcription delta/done events."""
-    session = StreamingSession(engine)
-    chunk = engine.samples_per_chunk
-    for start in range(0, len(samples), chunk):
-        piece = samples[start:start + chunk]
-        for upd in await asyncio.to_thread(session.feed, piece):
-            if upd.delta:
-                yield _sse({"type": "transcript.text.delta", "delta": upd.delta})
-    final = await asyncio.to_thread(session.finalize)
-    if final.delta:
-        yield _sse({"type": "transcript.text.delta", "delta": final.delta})
-    yield _sse({"type": "transcript.text.done", "text": final.text})
+    """Server-Sent Events stream of OpenAI transcription delta/done events.
+
+    Drives the cache-aware streaming loop over the full clip (``stream_file``),
+    forwarding only the new text each step.
+    """
+    # stream_file is a blocking generator; drain it in a worker thread and hand
+    # cumulative transcripts back as deltas.
+    queue: asyncio.Queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def _produce():
+        try:
+            for text in engine.stream_file(samples):
+                loop.call_soon_threadsafe(queue.put_nowait, ("text", text))
+        except Exception as exc:  # surface to the consumer
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+    asyncio.get_running_loop().run_in_executor(None, _produce)
+
+    emitted = ""
+    while True:
+        kind, payload = await queue.get()
+        if kind == "text":
+            delta = text_delta(emitted, payload)
+            if delta:
+                emitted = payload
+                yield _sse({"type": "transcript.text.delta", "delta": delta})
+        elif kind == "error":
+            yield _sse({"type": "error", "error": {"message": payload}})
+            break
+        else:  # done
+            break
+    yield _sse({"type": "transcript.text.done", "text": emitted})
     yield "data: [DONE]\n\n"
 
 

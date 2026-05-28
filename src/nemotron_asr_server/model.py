@@ -3,19 +3,27 @@
 Encapsulates loading ``nvidia/nemotron-speech-streaming-en-0.6b`` and exposes a
 small, testable surface used by the HTTP and WebSocket layers:
 
-* :meth:`AsrEngine.transcribe`        — offline transcription of a full clip.
-* :meth:`AsrEngine.init_cache`        — fresh streaming cache state.
-* :meth:`AsrEngine.preprocess`        — raw PCM -> mel features for a chunk.
-* :meth:`AsrEngine.stream_step`       — one cache-aware streaming step.
+* :meth:`AsrEngine.transcribe`   — offline transcription of a full clip.
+* :meth:`AsrEngine.new_stream`   — fresh per-connection streaming state.
+* :meth:`AsrEngine.advance`      — feed more audio to a live stream, get the
+                                    cumulative transcript so far.
+* :meth:`AsrEngine.stream_file`  — iterate cumulative transcripts over a full clip
+                                    (used by the SSE file endpoint).
 
-Heavy imports (``torch`` / ``nemo``) are deferred to :meth:`load` so this module
-(and everything that imports it) stays importable without the CUDA stack — which
+Streaming is built on NeMo's ``CacheAwareStreamingAudioBuffer`` +
+``calc_drop_extra_pre_encoded`` — the supported cache-aware streaming path — rather
+than hand-rolled chunk math (which mishandles the pre-encode cache and the
+first-step ``drop_extra_pre_encoded``, producing zero-frame encoder inputs).
+
+Heavy imports (``torch`` / ``nemo``) are deferred to :meth:`load` (and the
+streaming helpers) so this module stays importable without the CUDA stack — which
 is what lets the unit tests run on a CPU-only / dependency-light machine.
 """
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,17 +34,27 @@ from . import TARGET_SAMPLE_RATE
 from .config import Settings
 
 
+def _regular(value: Any, default: int) -> int:
+    """streaming_cfg fields may be a scalar or ``[first, regular]`` — take regular."""
+    if isinstance(value, (list, tuple)):
+        return int(value[-1]) if len(value) else default
+    if isinstance(value, int):
+        return value
+    return default
+
+
 @dataclass
-class StreamState:
-    """Per-connection streaming state for one audio stream."""
+class LiveStreamState:
+    """Per-connection state for one live audio stream."""
 
     cache_last_channel: Any
     cache_last_time: Any
     cache_last_channel_len: Any
+    raw: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    consumed_chunks: int = 0
     previous_hypotheses: Any = None
     pred_out_stream: Any = None
-    step: int = 0
-    extra: dict[str, Any] = field(default_factory=dict)
+    last_text: str = ""
 
 
 class AsrEngine:
@@ -50,9 +68,13 @@ class AsrEngine:
         self.lock = threading.Lock()
 
         # Filled in after load():
-        self.samples_per_chunk: int = TARGET_SAMPLE_RATE  # 1 s fallback
         self.subsampling_factor: int = 8
         self.feature_hop_samples: int = 160  # 10 ms @ 16 kHz
+        self.chunk_size_frames: int = 0      # encoder-feature frames per streaming step
+        self.online_normalization: bool = True
+        # Drain trigger: how many new raw samples warrant running a streaming step.
+        self.samples_per_chunk: int = TARGET_SAMPLE_RATE
+        self.max_buffered_seconds: float = 300.0
 
     # ------------------------------------------------------------------ load
     def load(self) -> None:
@@ -67,8 +89,8 @@ class AsrEngine:
         model = model.to(self._resolve_device())
         model.eval()
 
-        # Pick the latency/accuracy operating point. Cache-aware multi-lookahead
-        # models expose set_default_att_context_size; tolerate models that don't.
+        # Pick the latency/accuracy operating point. This also (re)computes the
+        # encoder's streaming_cfg for cache-aware multi-lookahead models.
         att = s.att_context_size()
         if hasattr(model.encoder, "set_default_att_context_size"):
             model.encoder.set_default_att_context_size(att_context_size=att)
@@ -80,12 +102,13 @@ class AsrEngine:
         self._configure_greedy_decoding(model)
 
         self.model = model
-        self._derive_chunking()
+        self._derive_streaming_params()
         logger.info(
-            "Model ready: samples_per_chunk={} (~{:.0f} ms), subsampling={}",
-            self.samples_per_chunk,
+            "Model ready: chunk={} frames (~{:.0f} ms/step), subsampling={}, online_norm={}",
+            self.chunk_size_frames,
             1000.0 * self.samples_per_chunk / TARGET_SAMPLE_RATE,
             self.subsampling_factor,
+            self.online_normalization,
         )
 
     def _resolve_device(self):
@@ -109,8 +132,7 @@ class AsrEngine:
         except Exception as exc:  # non-fatal: model keeps its default decoding
             logger.warning("Could not force greedy decoding ({}); using model default.", exc)
 
-    def _derive_chunking(self) -> None:
-        """Compute how many raw samples make up one streaming step."""
+    def _derive_streaming_params(self) -> None:
         model = self.model
         # Feature hop (window stride) in samples.
         try:
@@ -128,23 +150,22 @@ class AsrEngine:
         else:
             self.subsampling_factor = int(getattr(model.cfg.encoder, "subsampling_factor", 8))
 
-        # Prefer the streaming config NeMo computes for the chosen att context.
-        chunk_feat = None
-        streaming_cfg = getattr(model.encoder, "streaming_cfg", None)
-        if streaming_cfg is not None:
-            chunk = getattr(streaming_cfg, "chunk_size", None)
-            if isinstance(chunk, (list, tuple)):
-                chunk = chunk[-1]
-            if isinstance(chunk, int) and chunk > 0:
-                chunk_feat = chunk
+        # Per-chunk normalization is required for stable streaming when the model
+        # normalizes features globally (per_feature/all_features).
+        norm = getattr(model.cfg.preprocessor, "normalize", "per_feature")
+        self.online_normalization = norm in ("per_feature", "all_features")
 
-        if chunk_feat is None:
-            # One encoder frame of look-ahead worth of audio per step:
-            # (right_context + 1) encoder frames * subsampling feature frames.
-            enc_frames = self.settings.right_context() + 1
-            chunk_feat = enc_frames * self.subsampling_factor
+        # Streaming chunk size (in encoder-feature frames) drives the drain trigger.
+        scfg = getattr(model.encoder, "streaming_cfg", None)
+        self.chunk_size_frames = _regular(getattr(scfg, "chunk_size", None), 0) if scfg else 0
+        if self.chunk_size_frames <= 0:
+            # Fallback: one look-ahead window of audio per step.
+            self.chunk_size_frames = (self.settings.right_context() + 1) * self.subsampling_factor
 
-        self.samples_per_chunk = max(1, chunk_feat * self.feature_hop_samples)
+        # Each feature frame == hop samples; drain when ~one chunk of new audio arrived.
+        self.samples_per_chunk = max(
+            self.feature_hop_samples, self.chunk_size_frames * self.feature_hop_samples
+        )
 
     # -------------------------------------------------------------- offline
     def transcribe(self, samples: np.ndarray) -> str:
@@ -156,49 +177,119 @@ class AsrEngine:
         return _extract_text(out[0])
 
     # ------------------------------------------------------------ streaming
-    def init_cache(self, batch_size: int = 1) -> StreamState:
-        ch, tm, ch_len = self.model.encoder.get_initial_cache_state(batch_size=batch_size)
-        return StreamState(cache_last_channel=ch, cache_last_time=tm, cache_last_channel_len=ch_len)
+    def _new_buffer(self):
+        from nemo.collections.asr.parts.utils.streaming_utils import (
+            CacheAwareStreamingAudioBuffer,
+        )
 
-    def preprocess(self, samples: np.ndarray):
-        """Turn mono float32 PCM into (processed_signal, processed_length) tensors."""
-        torch = self._torch
-        device = next(self.model.parameters()).device
-        sig = torch.tensor(samples, dtype=torch.float32, device=device).unsqueeze(0)
-        length = torch.tensor([sig.shape[1]], dtype=torch.int64, device=device)
-        processed, processed_len = self.model.preprocessor(input_signal=sig, length=length)
-        return processed, processed_len
+        return CacheAwareStreamingAudioBuffer(
+            model=self.model,
+            online_normalization=self.online_normalization,
+            pad_and_drop_preencoded=False,
+        )
 
-    def stream_step(
-        self, state: StreamState, processed_signal, processed_length, *, is_final: bool
-    ):
-        """Run one cache-aware streaming step, returning cumulative transcript text."""
+    def new_stream(self) -> LiveStreamState:
+        ch, tm, ch_len = self.model.encoder.get_initial_cache_state(batch_size=1)
+        return LiveStreamState(
+            cache_last_channel=ch, cache_last_time=tm, cache_last_channel_len=ch_len
+        )
+
+    def advance(self, state: LiveStreamState, raw_audio: np.ndarray, is_final: bool) -> str:
+        """Append audio and run streaming steps for any newly-complete chunks.
+
+        Returns the cumulative transcript so far. Cheap no-op (returns the last
+        text) until at least one new full chunk of audio is available, unless
+        ``is_final`` forces a flush.
+        """
+        if raw_audio is not None and raw_audio.size:
+            state.raw = np.concatenate([state.raw, np.asarray(raw_audio, dtype=np.float32)])
+
+        if not is_final:
+            new_samples = state.raw.shape[0] - state.consumed_chunks * self.samples_per_chunk
+            if new_samples < self.samples_per_chunk:
+                return state.last_text
+            if state.raw.shape[0] > self.max_buffered_seconds * TARGET_SAMPLE_RATE:
+                logger.warning(
+                    "Streaming buffer exceeded {:.0f}s without a finalize/commit; "
+                    "send a finalize/reset for long sessions.",
+                    self.max_buffered_seconds,
+                )
+
+        if state.raw.shape[0] == 0:
+            return state.last_text
+
+        from nemo.collections.asr.parts.utils.streaming_utils import calc_drop_extra_pre_encoded
+
         with self.lock:
-            (
-                pred_out_stream,
-                transcribed_texts,
-                cache_last_channel,
-                cache_last_time,
-                cache_last_channel_len,
-                previous_hypotheses,
-            ) = self.model.conformer_stream_step(
-                processed_signal=processed_signal,
-                processed_signal_length=processed_length,
-                cache_last_channel=state.cache_last_channel,
-                cache_last_time=state.cache_last_time,
-                cache_last_channel_len=state.cache_last_channel_len,
-                keep_all_outputs=is_final,
-                previous_hypotheses=state.previous_hypotheses,
-                previous_pred_out=state.pred_out_stream,
-                return_transcription=True,
-            )
-        state.cache_last_channel = cache_last_channel
-        state.cache_last_time = cache_last_time
-        state.cache_last_channel_len = cache_last_channel_len
-        state.previous_hypotheses = previous_hypotheses
-        state.pred_out_stream = pred_out_stream
-        state.step += 1
-        return _extract_text(transcribed_texts[0] if transcribed_texts else "")
+            buffer = self._new_buffer()
+            buffer.append_audio(state.raw, stream_id=-1)
+            processed_this_call = 0
+            for step_num, (chunk_audio, chunk_lengths) in enumerate(buffer):
+                # Already handled in a previous drain (re-slicing is deterministic).
+                if step_num < state.consumed_chunks:
+                    continue
+                # Mid-stream, leave the trailing padded chunk for later / finalize.
+                if not is_final and buffer.is_buffer_empty():
+                    break
+                (
+                    state.pred_out_stream,
+                    transcribed_texts,
+                    state.cache_last_channel,
+                    state.cache_last_time,
+                    state.cache_last_channel_len,
+                    state.previous_hypotheses,
+                ) = self.model.conformer_stream_step(
+                    processed_signal=chunk_audio,
+                    processed_signal_length=chunk_lengths,
+                    cache_last_channel=state.cache_last_channel,
+                    cache_last_time=state.cache_last_time,
+                    cache_last_channel_len=state.cache_last_channel_len,
+                    keep_all_outputs=buffer.is_buffer_empty(),
+                    previous_hypotheses=state.previous_hypotheses,
+                    previous_pred_out=state.pred_out_stream,
+                    drop_extra_pre_encoded=calc_drop_extra_pre_encoded(self.model, step_num, False),
+                    return_transcription=True,
+                )
+                state.consumed_chunks += 1
+                processed_this_call += 1
+                if transcribed_texts:
+                    state.last_text = _extract_text(transcribed_texts[0])
+
+        return state.last_text
+
+    def stream_file(self, samples: np.ndarray) -> Iterator[str]:
+        """Yield the cumulative transcript after each streaming step over a full clip."""
+        if self.model is None:
+            raise RuntimeError("Model not loaded. Call load() first.")
+        from nemo.collections.asr.parts.utils.streaming_utils import calc_drop_extra_pre_encoded
+
+        with self.lock:
+            ch, tm, ch_len = self.model.encoder.get_initial_cache_state(batch_size=1)
+            previous_hypotheses = pred_out_stream = None
+            buffer = self._new_buffer()
+            buffer.append_audio(np.asarray(samples, dtype=np.float32), stream_id=-1)
+            for step_num, (chunk_audio, chunk_lengths) in enumerate(buffer):
+                (
+                    pred_out_stream,
+                    transcribed_texts,
+                    ch,
+                    tm,
+                    ch_len,
+                    previous_hypotheses,
+                ) = self.model.conformer_stream_step(
+                    processed_signal=chunk_audio,
+                    processed_signal_length=chunk_lengths,
+                    cache_last_channel=ch,
+                    cache_last_time=tm,
+                    cache_last_channel_len=ch_len,
+                    keep_all_outputs=buffer.is_buffer_empty(),
+                    previous_hypotheses=previous_hypotheses,
+                    previous_pred_out=pred_out_stream,
+                    drop_extra_pre_encoded=calc_drop_extra_pre_encoded(self.model, step_num, False),
+                    return_transcription=True,
+                )
+                if transcribed_texts:
+                    yield _extract_text(transcribed_texts[0])
 
 
 def _extract_text(item: Any) -> str:

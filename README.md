@@ -324,12 +324,14 @@ against a fake engine, and HTTP/WebSocket route wiring via `TestClient`.
 - **Loading** — `nemo.collections.asr.models.ASRModel.from_pretrained(...)`, moved to the GPU,
   `eval()`, with `encoder.set_default_att_context_size(...)` set from the chosen profile and greedy
   RNNT decoding for low latency.
-- **Streaming** — each connection gets its own cache (`get_initial_cache_state`) and calls
-  `conformer_stream_step(...)` per audio chunk, threading the
-  `cache_last_channel` / `cache_last_time` / `cache_last_channel_len` tensors and
-  `previous_hypotheses` between steps. The model returns a *cumulative* transcript; the server emits
-  only the new delta to avoid downstream duplication. On finalize, trailing silence is padded so the
-  encoder's look-ahead flushes the last words.
+- **Streaming** — chunking goes through NeMo's `CacheAwareStreamingAudioBuffer`, which prepares each
+  step's features (the `pre_encode_cache` + chunk window, per-chunk normalized) and is driven with
+  `conformer_stream_step(...)` + `calc_drop_extra_pre_encoded(...)` — the supported cache-aware path.
+  Each connection threads its own `cache_last_channel` / `cache_last_time` / `cache_last_channel_len`
+  tensors and `previous_hypotheses` between steps. The model returns a *cumulative* transcript; the
+  server emits only the new delta to avoid downstream duplication. The trailing (look-ahead) chunk is
+  deferred until more audio arrives or the stream is finalized, so trailing words land on finalize.
+  Long-running streams should send a periodic `finalize`/`commit` to bound per-utterance memory.
 - **Audio** — uploads are decoded to 16 kHz mono float32 via libsndfile, falling back to ffmpeg for
   compressed formats; the WebSockets accept 16 kHz `int16` PCM directly.
 - **Concurrency** — one shared model on the GPU with inference serialized by a lock; each stream owns

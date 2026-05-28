@@ -1,11 +1,10 @@
-"""Cache-aware streaming session.
+"""Live streaming session.
 
-A :class:`StreamingSession` owns the per-connection cache state and turns a
-continuous flow of raw 16 kHz mono float32 PCM into incremental transcript
-updates. It is engine-agnostic: it only calls the small ``AsrEngine`` surface
-(``init_cache`` / ``preprocess`` / ``stream_step`` + the ``samples_per_chunk``,
-``feature_hop_samples`` and ``subsampling_factor`` attributes), which is what
-lets it be unit-tested against a mocked engine without torch or a GPU.
+A :class:`StreamingSession` is a thin per-connection delegate over the engine's
+``new_stream`` / ``advance`` API: it forwards incoming PCM, then forwards only the
+newly-appended text (the *delta*) so downstream consumers don't see duplication.
+All cache-aware chunking lives in the engine; this layer stays engine-agnostic and
+unit-testable against a mocked engine (no torch/GPU).
 """
 
 from __future__ import annotations
@@ -13,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+
+_EMPTY = np.zeros(0, dtype=np.float32)
 
 
 @dataclass
@@ -44,8 +45,7 @@ def text_delta(previous: str, current: str) -> str:
 class StreamingSession:
     def __init__(self, engine):
         self.engine = engine
-        self.state = engine.init_cache(batch_size=1)
-        self._buffer = np.zeros(0, dtype=np.float32)
+        self.state = engine.new_stream()
         self._emitted = ""
         self._closed = False
 
@@ -54,55 +54,22 @@ class StreamingSession:
         return self._emitted
 
     def feed(self, pcm: np.ndarray) -> list[TranscriptUpdate]:
-        """Append PCM and emit an update for every complete chunk now available."""
+        """Forward PCM; emit an update when new transcript text is available."""
         if self._closed:
             raise RuntimeError("Cannot feed audio after the session is finalized.")
-        if pcm.size:
-            self._buffer = np.concatenate([self._buffer, np.asarray(pcm, dtype=np.float32)])
-
-        updates: list[TranscriptUpdate] = []
-        chunk = self.engine.samples_per_chunk
-        while self._buffer.shape[0] >= chunk:
-            piece, self._buffer = self._buffer[:chunk], self._buffer[chunk:]
-            upd = self._step(piece, is_final=False)
-            if upd is not None:
-                updates.append(upd)
-        return updates
+        text = self.engine.advance(self.state, np.asarray(pcm, dtype=np.float32), is_final=False)
+        delta = text_delta(self._emitted, text)
+        if not delta:
+            return []
+        self._emitted = text
+        return [TranscriptUpdate(delta=delta, text=text, is_final=False)]
 
     def finalize(self) -> TranscriptUpdate:
-        """Flush remaining audio with trailing silence and return the final update."""
+        """Flush any buffered audio and return the final update."""
         if self._closed:
             return TranscriptUpdate(delta="", text=self._emitted, is_final=True)
         self._closed = True
-
-        tail = self._buffer
-        self._buffer = np.zeros(0, dtype=np.float32)
-
-        # Pad enough silence to flush the encoder look-ahead so trailing words land.
-        pad_frames = (self._right_context() + 1) * self.engine.subsampling_factor
-        pad = np.zeros(pad_frames * self.engine.feature_hop_samples, dtype=np.float32)
-        final_chunk = np.concatenate([tail, pad]) if tail.size else pad
-
-        upd = self._step(final_chunk, is_final=True)
-        if upd is None:
-            upd = TranscriptUpdate(delta="", text=self._emitted, is_final=True)
-        else:
-            upd = TranscriptUpdate(delta=upd.delta, text=upd.text, is_final=True)
-        return upd
-
-    # ------------------------------------------------------------------ internals
-    def _right_context(self) -> int:
-        return self.engine.settings.right_context()
-
-    def _step(self, samples: np.ndarray, *, is_final: bool) -> TranscriptUpdate | None:
-        if samples.size == 0:
-            return None
-        processed, processed_len = self.engine.preprocess(samples)
-        text = self.engine.stream_step(
-            self.state, processed, processed_len, is_final=is_final
-        )
+        text = self.engine.advance(self.state, _EMPTY, is_final=True)
         delta = text_delta(self._emitted, text)
         self._emitted = text
-        if not delta and not is_final:
-            return None
-        return TranscriptUpdate(delta=delta, text=text, is_final=is_final)
+        return TranscriptUpdate(delta=delta, text=text, is_final=True)
